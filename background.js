@@ -11,6 +11,7 @@ const MAX_RECONNECT_DELAY = 16000;
 let activePorts = new Set();
 let latestSelection = null;
 let heartbeatInterval = null;
+const syncCallbacks = new Map();
 
 // Tracks tabs that have already had inject.js injected into the MAIN world.
 // Prevents redundant re-injection on repeated requests to the same tab.
@@ -80,6 +81,15 @@ function connectWebSocket() {
     try {
       const message = JSON.parse(event.data);
       
+      if (message.event === "SYNC_SESSION_RESPONSE") {
+        const callback = syncCallbacks.get(message.requestId);
+        if (callback) {
+          syncCallbacks.delete(message.requestId);
+          callback(message);
+        }
+        return;
+      }
+
       if (message.action === "GET_NODE_DATA") {
         const { nodeId, fileKey, fetchSelection } = message;
         const requestId = message.requestId || message.id || "default_id";
@@ -156,7 +166,7 @@ async function handleGetNodeData(requestId, fileKey, nodeId, fetchSelection = fa
     }
     
     if (!targetTab && figmaTabs.length > 0) {
-      targetTab = figmaTabs[0];
+      targetTab = figmaTabs.find(t => t.active) || figmaTabs[0];
     }
 
     if (targetTab) {
@@ -164,20 +174,46 @@ async function handleGetNodeData(requestId, fileKey, nodeId, fetchSelection = fa
 
       await injectMainWorldScript(targetTab.id);
 
-      chrome.tabs.sendMessage(targetTab.id, { action: "FETCH_NODE_DATA", fileKey, nodeId, fetchSelection }, (response) => {
-        if (chrome.runtime.lastError) {
-          console.warn("[Figma MCP] Content script unavailable:", chrome.runtime.lastError.message);
-          sendWebSocketResponse(requestId, { success: false, error: `Content script unavailable: ${chrome.runtime.lastError.message}` });
-          return;
-        }
+      const dispatchQuery = (tabId, payload) => {
+        chrome.tabs.sendMessage(tabId, payload, async (response) => {
+          if (chrome.runtime.lastError) {
+            console.warn("[Figma MCP] Content script unavailable, attempting dynamic injection:", chrome.runtime.lastError.message);
+            try {
+              await chrome.scripting.executeScript({
+                target: { tabId },
+                files: ["content.js"]
+              });
+              setTimeout(() => {
+                chrome.tabs.sendMessage(tabId, payload, (retryRes) => {
+                  if (chrome.runtime.lastError) {
+                    console.warn("[Figma MCP] Content script still unavailable after injection:", chrome.runtime.lastError.message);
+                    sendWebSocketResponse(requestId, { success: false, error: `Content script unavailable: ${chrome.runtime.lastError.message}` });
+                    return;
+                  }
+                  if (retryRes && retryRes.success) {
+                    sendWebSocketResponse(requestId, { success: true, data: retryRes.data });
+                  } else {
+                    sendWebSocketResponse(requestId, { success: false, error: retryRes?.error || "Content script failed to retrieve node data." });
+                  }
+                });
+              }, 150);
+              return;
+            } catch (injectErr) {
+              sendWebSocketResponse(requestId, { success: false, error: `Content script unavailable: ${injectErr.message}` });
+              return;
+            }
+          }
 
-        if (response && response.success) {
-          sendWebSocketResponse(requestId, { success: true, data: response.data });
-        } else {
-          console.warn("[Figma MCP] Content script failed node fetch. Error:", response?.error);
-          sendWebSocketResponse(requestId, { success: false, error: response?.error || "Content script failed to retrieve node data." });
-        }
-      });
+          if (response && response.success) {
+            sendWebSocketResponse(requestId, { success: true, data: response.data });
+          } else {
+            console.warn("[Figma MCP] Content script failed node fetch. Error:", response?.error);
+            sendWebSocketResponse(requestId, { success: false, error: response?.error || "Content script failed to retrieve node data." });
+          }
+        });
+      };
+
+      dispatchQuery(targetTab.id, { action: "FETCH_NODE_DATA", fileKey, nodeId, fetchSelection });
     } else {
       console.log("[Figma MCP] No active Figma tab found.");
       sendWebSocketResponse(requestId, { success: false, error: "No active Figma tab found in Google Chrome. Please open Figma to enable extraction." });
@@ -252,6 +288,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     reconnectDelay = 1000;
     connectWebSocket();
     sendResponse({ success: true });
+    return true;
+  }
+
+  if (message.action === "TRIGGER_SYNC_SESSION") {
+    console.log("[Figma MCP] Triggering session sync via MCP WebSocket...");
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      sendResponse({
+        success: false,
+        error: "Local MCP server is offline. Please start 'npm start' on 127.0.0.1:9223."
+      });
+      return true;
+    }
+
+    const syncId = `sync_${Date.now()}`;
+    const timeout = setTimeout(() => {
+      syncCallbacks.delete(syncId);
+      sendResponse({ success: false, error: "Session sync timed out after 15s." });
+    }, 15000);
+
+    syncCallbacks.set(syncId, (resp) => {
+      clearTimeout(timeout);
+      sendResponse(resp);
+    });
+
+    socket.send(JSON.stringify({
+      event: "TRIGGER_SYNC_SESSION",
+      requestId: syncId
+    }));
     return true;
   }
 });

@@ -62,12 +62,27 @@ function runSessionSync(args = []) {
       });
 
       proc.on("close", (code) => {
+        const trimmedStdout = stdout.trim();
+        let parsed = null;
+        if (trimmedStdout) {
+          try {
+            parsed = JSON.parse(trimmedStdout);
+          } catch (_) {}
+        }
+
         if (code !== 0) {
+          if (parsed && !parsed.success && parsed.error) {
+            return reject(new Error(parsed.error));
+          }
           return reject(new Error(stderr.trim() || `Session sync failed with exit code ${code}`));
         }
+
+        if (parsed) {
+          return resolve(parsed);
+        }
+
         try {
-          const parsed = JSON.parse(stdout.trim());
-          resolve(parsed);
+          resolve(JSON.parse(trimmedStdout));
         } catch (err) {
           reject(new Error(`Failed to parse session sync output: ${stdout || stderr}`));
         }

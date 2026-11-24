@@ -222,10 +222,10 @@ function main() {
     const matchesTarget = targetHarness === "all" || harness.id.toLowerCase() === targetHarness || targetHarness === "any";
     if (!matchesTarget) continue;
 
-    // Check if harness host directory or parent exists (or if target is specific)
+    // Check if harness host directory exists (or if target is workspace/specific)
     const hostDir = path.dirname(harness.configPath);
-    const parentDir = path.dirname(hostDir);
-    const exists = fs.existsSync(hostDir) || (isWin && fs.existsSync(parentDir)) || targetHarness !== "all";
+    const isWorkspaceConfig = harness.id.includes("workspace") || harness.configPath.startsWith(ROOT_DIR);
+    const exists = fs.existsSync(hostDir) || isWorkspaceConfig || targetHarness !== "all";
 
     if (exists || targetHarness !== "all") {
       const ok = configureHarness(harness, dryRun);

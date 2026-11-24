@@ -92,10 +92,11 @@ window.addEventListener("message", (event) => {
   const msg = event.data;
   if (msg && msg.source === "figma-mcp-main") {
     if (msg.action === "FETCH_NODE_DATA_RESPONSE") {
-      const callback = pendingCallbacks.get(msg.requestId);
-      if (callback) {
+      const entry = pendingCallbacks.get(msg.requestId);
+      if (entry) {
+        clearTimeout(entry.timeout);
         pendingCallbacks.delete(msg.requestId);
-        callback(msg.response);
+        entry.callback(msg.response);
       }
     }
   }
@@ -105,7 +106,14 @@ window.addEventListener("message", (event) => {
 function executeFetch(fileKey, nodeId, fetchSelection, sendResponse) {
   try {
     const requestId = Math.random().toString(36).substring(2, 15);
-    pendingCallbacks.set(requestId, sendResponse);
+    const timeout = setTimeout(() => {
+      if (pendingCallbacks.has(requestId)) {
+        pendingCallbacks.delete(requestId);
+        sendResponse({ success: false, error: "Timed out waiting for response from inject.js" });
+      }
+    }, 9500);
+
+    pendingCallbacks.set(requestId, { callback: sendResponse, timeout });
     
     window.postMessage({
       source: "figma-mcp-isolated",

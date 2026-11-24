@@ -33,6 +33,10 @@ const pendingRequests = new Map();
 const wss = new WebSocketServer({ port: WEBSOCKET_PORT, host: "127.0.0.1" });
 console.error(`[MCP Bridge] WebSocket Server starting on ws://127.0.0.1:${WEBSOCKET_PORT}...`);
 
+wss.on("error", (error) => {
+  console.error("[MCP Bridge] WebSocket Server fatal error:", error.message);
+});
+
 wss.on("connection", (ws) => {
   console.error("[MCP Bridge] Browser extension connected.");
   extensionSocket = ws;
@@ -44,6 +48,29 @@ wss.on("connection", (ws) => {
       // Handle heartbeats
       if (msg.event === "PING") {
         ws.send(JSON.stringify({ event: "PONG" }));
+        return;
+      }
+
+      // Handle session sync requests from extension popup
+      if (msg.event === "TRIGGER_SYNC_SESSION" || msg.action === "TRIGGER_SYNC_SESSION") {
+        const syncRequestId = msg.requestId;
+        syncFigmaSessionToBrowser()
+          .then((metadata) => {
+            ws.send(JSON.stringify({
+              event: "SYNC_SESSION_RESPONSE",
+              requestId: syncRequestId,
+              success: true,
+              metadata
+            }));
+          })
+          .catch((err) => {
+            ws.send(JSON.stringify({
+              event: "SYNC_SESSION_RESPONSE",
+              requestId: syncRequestId,
+              success: false,
+              error: err.message
+            }));
+          });
         return;
       }
 
@@ -79,6 +106,11 @@ wss.on("connection", (ws) => {
     console.error("[MCP Bridge] Browser extension disconnected.");
     if (extensionSocket === ws) {
       extensionSocket = null;
+      for (const [id, req] of pendingRequests.entries()) {
+        clearTimeout(req.timeout);
+        req.reject(new Error("Browser extension disconnected during request"));
+      }
+      pendingRequests.clear();
     }
   });
 
@@ -224,7 +256,15 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (name === "get_figma_node") {
       let { fileKey, nodeId } = args || {};
 
-      // Auto-detect missing arguments from active browser session
+      // 1. Auto-detect missing arguments from live extension tracked selection
+      if (!fileKey && lastSelection?.fileKey) {
+        fileKey = lastSelection.fileKey;
+      }
+      if (!nodeId && lastSelection?.nodeId) {
+        nodeId = lastSelection.nodeId;
+      }
+
+      // 2. Auto-detect missing arguments from active desktop/browser session
       if (!fileKey || !nodeId) {
         try {
           const activeState = await getActiveSessionState();
@@ -284,19 +324,15 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       let nodeId = null;
       let source = "live_browser_extension";
 
-      // 1. Try extension if connected
+      // 1. Try extension if connected (always query live selection from active tab)
       if (extensionSocket && extensionSocket.readyState === 1) {
         try {
-          let fetchSelection = true;
-          if (lastSelection) {
-            fileKey = lastSelection.fileKey;
-            nodeId = lastSelection.nodeId;
-            fetchSelection = false;
-            console.error(`[MCP Bridge] Active Selection mapped to File=${fileKey}, Node=${nodeId}`);
-          } else {
-            console.error("[MCP Bridge] No selection tracked yet. Querying active tab selection dynamically...");
+          fileKey = lastSelection?.fileKey || null;
+          console.error("[MCP Bridge] Querying active tab selection dynamically from extension...");
+          nodeData = await queryExtension(fileKey, null, true);
+          if (nodeData?.id) {
+            nodeId = nodeData.id;
           }
-          nodeData = await queryExtension(fileKey, nodeId, fetchSelection);
         } catch (extErr) {
           console.error(`[MCP Bridge] Extension selection query failed (${extErr.message}). Falling back to loaded session...`);
         }

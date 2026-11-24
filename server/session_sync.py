@@ -355,7 +355,7 @@ def sync_to_mcp_profile(session_data):
 
     mcp_key = get_dpapi_key(mcp_local_state)
     if not mcp_key:
-        raise RuntimeError(f"Could not retrieve DPAPI master key from {mcp_local_state}")
+        raise RuntimeError(f"Could not retrieve DPAPI master key from {mcp_local_state}. Please ensure chrome-devtools-mcp has been initialized.")
 
     mcp_aesgcm = AESGCM(mcp_key)
 
@@ -525,17 +525,22 @@ def get_discovered_pat():
             return val.strip()
 
     # Search Antigravity / Gemini CLI config
-    mcp_config = os.path.expandvars(r'%USERPROFILE%\.gemini\config\mcp_config.json')
-    if os.path.exists(mcp_config):
-        try:
-            with open(mcp_config, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            figma_env = data.get('mcpServers', {}).get('figma', {}).get('env', {})
-            token = figma_env.get('FIGMA_PERSONAL_ACCESS_TOKEN') or figma_env.get('FIGMA_API_KEY')
-            if token and token.strip():
-                return token.strip()
-        except Exception:
-            pass
+    candidate_paths = [
+        os.path.expandvars(r'%USERPROFILE%\.gemini\antigravity\mcp_config.json'),
+        os.path.expandvars(r'%USERPROFILE%\.gemini\config\mcp_config.json'),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'mcp_config.json')
+    ]
+    for mcp_config in candidate_paths:
+        if os.path.exists(mcp_config):
+            try:
+                with open(mcp_config, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                figma_env = data.get('mcpServers', {}).get('figma', {}).get('env', {})
+                token = figma_env.get('FIGMA_PERSONAL_ACCESS_TOKEN') or figma_env.get('FIGMA_API_KEY')
+                if token and token.strip():
+                    return token.strip()
+            except Exception:
+                pass
 
     return None
 

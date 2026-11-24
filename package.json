@@ -17,6 +17,10 @@
     "session-state": "python server/session_sync.py --active-state",
     "collect-session": "python server/session_sync.py --session-data"
   },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.1",
+    "ws": "^8.16.0"
+  },
   "keywords": [
     "figma",
     "mcp",

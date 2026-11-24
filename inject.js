@@ -1,4 +1,9 @@
 (function() {
+  if (window.__figmaMcpInjected) {
+    console.log("[Figma MCP Main] Script already active in main world context.");
+    return;
+  }
+  window.__figmaMcpInjected = true;
   console.log("[Figma MCP Main] Script injected into main world context.");
 
   // 0. Locate the figma object — it may live on the top-level window, inside a
@@ -222,7 +227,7 @@
     return Object.keys(a11y).length > 0 ? a11y : null;
   }
 
-  function normalizePluginNode(node, figma) {
+  function normalizePluginNode(node, figma, depth = 0, maxDepth = 40) {
     if (!node) return null;
 
     const result = {
@@ -248,8 +253,8 @@
       children: null
     };
 
-    if (node.children && node.children.length > 0) {
-      result.children = node.children.map(child => normalizePluginNode(child, figma));
+    if (depth < maxDepth && node.children && node.children.length > 0) {
+      result.children = node.children.map(child => normalizePluginNode(child, figma, depth + 1, maxDepth));
     }
 
     return result;
@@ -260,7 +265,10 @@
     const figma = await waitForFigma();
 
     // Figma IDs internally use colon format (e.g. 216:8485)
-    const normalizedNodeId = nodeId.replace(/-/g, ":");
+    const normalizedNodeId = String(nodeId || "").replace(/-/g, ":");
+    if (!normalizedNodeId) {
+      throw new Error("Invalid or empty nodeId provided.");
+    }
 
     let node = null;
     if (typeof figma.getNodeByIdAsync === "function") {
