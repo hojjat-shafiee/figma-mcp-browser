@@ -137,14 +137,19 @@ function getHarnessConfigs() {
 }
 
 function readJsonFile(filePath) {
-  if (!fs.existsSync(filePath)) return null;
+  if (!fs.existsSync(filePath)) return { exists: false, data: {} };
   try {
-    const raw = fs.readFileSync(filePath, "utf-8").trim();
-    if (!raw) return {};
-    return JSON.parse(raw);
+    const raw = fs.readFileSync(filePath, "utf-8").replace(/^\uFEFF/, "").trim();
+    if (!raw) return { exists: true, data: {} };
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      console.error(`[Setup] Warning: Could not parse ${filePath}: root must be a JSON object`);
+      return { exists: true, error: "root must be a JSON object" };
+    }
+    return { exists: true, data };
   } catch (err) {
     console.error(`[Setup] Warning: Could not parse ${filePath}: ${err.message}`);
-    return null;
+    return { exists: true, error: err.message };
   }
 }
 
@@ -158,7 +163,7 @@ function writeJsonFile(filePath, data, dryRun = false) {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
+    fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
     return true;
   } catch (err) {
     console.error(`[Setup] Failed to write ${filePath}: ${err.message}`);
@@ -170,12 +175,20 @@ function configureHarness(harness, dryRun = false) {
   const filePath = harness.configPath;
   if (!filePath) return false;
 
-  let config = readJsonFile(filePath) || {};
+  const readResult = readJsonFile(filePath);
+  if (readResult.error) {
+    console.error(`[Setup] Skipped ${harness.name}: existing config could not be parsed (file left untouched).`);
+    return false;
+  }
+  const config = readResult.data || {};
 
   if (harness.type === "zed") {
     // Zed context servers structure
-    if (!config.context_servers) {
+    if (config.context_servers === undefined || config.context_servers === null) {
       config.context_servers = {};
+    } else if (typeof config.context_servers !== "object" || Array.isArray(config.context_servers)) {
+      console.error(`[Setup] Skipped ${harness.name}: "context_servers" is not an object.`);
+      return false;
     }
     config.context_servers["figma-browser-bridge"] = {
       command: {
@@ -185,8 +198,11 @@ function configureHarness(harness, dryRun = false) {
     };
   } else {
     // Standard mcpServers structure
-    if (!config.mcpServers) {
+    if (config.mcpServers === undefined || config.mcpServers === null) {
       config.mcpServers = {};
+    } else if (typeof config.mcpServers !== "object" || Array.isArray(config.mcpServers)) {
+      console.error(`[Setup] Skipped ${harness.name}: "mcpServers" is not an object.`);
+      return false;
     }
     config.mcpServers["figma-browser-bridge"] = {
       command: "node",
@@ -204,8 +220,28 @@ function configureHarness(harness, dryRun = false) {
 function main() {
   const args = process.argv.slice(2);
   const dryRun = args.includes("--dry-run");
+  let targetHarness = "all";
   const targetIdx = args.indexOf("--harness");
-  const targetHarness = targetIdx !== -1 && targetIdx + 1 < args.length ? args[targetIdx + 1].toLowerCase() : "all";
+  if (targetIdx !== -1) {
+    const next = args[targetIdx + 1];
+    if (!next || next.startsWith("--")) {
+      console.error("[Setup] Error: --harness requires a harness id (for example --harness zed).");
+      process.exitCode = 1;
+      return;
+    }
+    targetHarness = next.toLowerCase();
+  } else {
+    const prefixed = args.find(a => a.startsWith("--harness="));
+    if (prefixed) {
+      const value = prefixed.slice("--harness=".length).trim().toLowerCase();
+      if (!value) {
+        console.error("[Setup] Error: --harness requires a harness id (for example --harness=zed).");
+        process.exitCode = 1;
+        return;
+      }
+      targetHarness = value;
+    }
+  }
 
   console.log("==================================================");
   console.log("   Figma MCP Bridge — Multi-Harness Setup Engine  ");
@@ -216,10 +252,18 @@ function main() {
   console.log(`Target       : ${targetHarness}\n`);
 
   const allHarnesses = getHarnessConfigs();
+  if (targetHarness !== "all" && !allHarnesses.some(h => h.id.toLowerCase() === targetHarness)) {
+    console.error(`[Setup] Error: Unknown harness "${targetHarness}".`);
+    console.error(`Available harnesses: ${allHarnesses.map(h => h.id).join(", ")}`);
+    process.exitCode = 1;
+    return;
+  }
+
   let configuredCount = 0;
+  let failedCount = 0;
 
   for (const harness of allHarnesses) {
-    const matchesTarget = targetHarness === "all" || harness.id.toLowerCase() === targetHarness || targetHarness === "any";
+    const matchesTarget = targetHarness === "all" || harness.id.toLowerCase() === targetHarness;
     if (!matchesTarget) continue;
 
     // Check if harness host directory exists (or if target is workspace/specific)
@@ -230,6 +274,7 @@ function main() {
     if (exists || targetHarness !== "all") {
       const ok = configureHarness(harness, dryRun);
       if (ok) configuredCount++;
+      else failedCount++;
     } else {
       console.log(`[-] Skipped ${harness.name} (Client not installed / directory absent)`);
     }
@@ -242,9 +287,13 @@ function main() {
     console.log(" 1. Restart your AI client (Claude, Antigravity, Cursor, etc.).");
     console.log(" 2. Load the unpacked extension in Chrome from the root directory.");
     console.log(" 3. Ask your AI agent to fetch a Figma layer (e.g. get_active_selection).");
-  } else {
+  } else if (failedCount === 0) {
     console.log("[!] No active AI client directories found for automatic injection.");
     console.log("You can manually copy the preset from harnesses/ into your client config.");
+  }
+  if (failedCount > 0) {
+    console.error(`[Setup] Warning: ${failedCount} harness configuration(s) failed or were skipped.`);
+    if (configuredCount === 0) process.exitCode = 1;
   }
   console.log("==================================================\n");
 }

@@ -20,6 +20,7 @@ function getPythonCandidates() {
 }
 
 const candidates = getPythonCandidates();
+const extraArgs = process.argv.slice(2);
 let index = 0;
 
 function run() {
@@ -31,16 +32,25 @@ function run() {
   const cmd = candidates[index++];
   let proc;
   try {
-    proc = spawn(cmd, [scriptPath], { stdio: "inherit" });
+    proc = spawn(cmd, [scriptPath, ...extraArgs], { stdio: "inherit", windowsHide: true });
   } catch (_) {
     return run();
   }
 
+  let failedToStart = false;
+
   proc.on("error", () => {
+    if (failedToStart) return;
+    failedToStart = true;
     run();
   });
 
-  proc.on("close", (code) => {
+  proc.on("close", (code, signal) => {
+    if (failedToStart) return;
+    if (signal) {
+      console.error(`[Package] Packaging terminated by signal ${signal}.`);
+      process.exit(1);
+    }
     process.exit(code ?? 0);
   });
 }

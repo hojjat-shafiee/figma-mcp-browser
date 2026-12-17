@@ -37,7 +37,8 @@
       "matches": [
         "https://*.figma.com/design/*",
         "https://*.figma.com/file/*",
-        "https://*.figma.com/board/*"
+        "https://*.figma.com/board/*",
+        "https://*.figma.com/proto/*"
       ],
       "js": ["content.js"],
       "run_at": "document_end"

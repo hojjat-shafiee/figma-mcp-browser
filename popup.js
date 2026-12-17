@@ -19,15 +19,90 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnSyncSession = document.getElementById("btnSyncSession");
   const toast = document.getElementById("statusToast");
 
+  let toastTimer = null;
+  let updatePromise = null;
+  let updateQueued = false;
+
+  const FIGMA_DOC_TYPES = new Set(["design", "file", "board", "proto"]);
+
+  function parseFigmaTabUrl(urlString) {
+    try {
+      const url = new URL(urlString);
+      const hostname = url.hostname.toLowerCase();
+      if (hostname !== "figma.com" && !hostname.endsWith(".figma.com")) return null;
+      const parts = url.pathname.split("/").filter(Boolean);
+      if (parts.length < 2) return null;
+      if (!FIGMA_DOC_TYPES.has(parts[0].toLowerCase())) return null;
+      let fileKey;
+      try {
+        fileKey = decodeURIComponent(parts[1]);
+      } catch (_) {
+        fileKey = parts[1];
+      }
+      if (!fileKey) return null;
+      const nodeParam = url.searchParams.get("node-id");
+      return {
+        fileKey,
+        nodeId: nodeParam ? nodeParam.replace(/-/g, ":") : null,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function getFocusedWindowId() {
+    try {
+      if (chrome.windows && typeof chrome.windows.getLastFocused === "function") {
+        const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+        return win && typeof win.id === "number" ? win.id : null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function pickActiveTab(figmaTabs) {
+    const activeTabs = figmaTabs.filter(t => t && t.active);
+    if (activeTabs.length === 1) return activeTabs[0];
+
+    const pool = activeTabs.length > 0 ? activeTabs : figmaTabs;
+    const focusedWindowId = await getFocusedWindowId();
+    if (focusedWindowId !== null) {
+      const focusedTab = pool.find(t => t.windowId === focusedWindowId);
+      if (focusedTab) return focusedTab;
+    }
+    return pool.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+  }
+
   function showToast(message, type = "success", duration = 3000) {
+    if (toastTimer) clearTimeout(toastTimer);
     toast.textContent = message;
-    toast.className = `toast toast-${type}`;
-    setTimeout(() => {
+    toast.className = `toast toast-${type === "error" ? "error" : "success"}`;
+    toastTimer = setTimeout(() => {
       toast.className = "toast hidden";
+      toastTimer = null;
     }, duration);
   }
 
-  async function updateUI() {
+  async function findFigmaCookie(name) {
+    const urls = ["https://www.figma.com/", "https://www.figma.com"];
+    for (const url of urls) {
+      try {
+        const cookie = await chrome.cookies.get({ url, name });
+        if (cookie) return cookie;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function isCookieValid(cookie) {
+    if (!cookie || !cookie.value) return false;
+    if (typeof cookie.expirationDate === "number" && cookie.expirationDate > 0) {
+      return cookie.expirationDate * 1000 > Date.now();
+    }
+    return true;
+  }
+
+  async function runUpdateUI() {
     try {
       // 1. Query background service worker state
       const state = await chrome.runtime.sendMessage({ action: "GET_POPUP_STATE" }).catch(() => null);
@@ -37,40 +112,41 @@ document.addEventListener("DOMContentLoaded", () => {
         wsStatusText.textContent = "Connected (Ready)";
         bridgeStatusBadge.textContent = "Connected";
         bridgeStatusBadge.className = "badge badge-connected";
+      } else if (state?.isConnecting) {
+        wsDot.className = "status-dot dot-amber";
+        wsStatusText.textContent = "Reconnecting...";
+        bridgeStatusBadge.textContent = "Connecting";
+        bridgeStatusBadge.className = "badge badge-reconnecting";
       } else {
         wsDot.className = "status-dot dot-red";
-        wsStatusText.textContent = state?.isConnecting ? "Reconnecting..." : "Offline (Port 9223)";
-        bridgeStatusBadge.textContent = state?.isConnecting ? "Connecting" : "Offline";
-        bridgeStatusBadge.className = state?.isConnecting ? "badge badge-reconnecting" : "badge badge-disconnected";
+        wsStatusText.textContent = "Offline (Port 9223)";
+        bridgeStatusBadge.textContent = "Offline";
+        bridgeStatusBadge.className = "badge badge-disconnected";
       }
 
       // 2. Query active tabs for Figma
       const tabs = await chrome.tabs.query({ url: "https://*.figma.com/*" });
-      const figmaTabs = tabs.filter(t => t.url && (t.url.includes("/design/") || t.url.includes("/file/") || t.url.includes("/board/")));
+      const figmaTabs = (tabs || []).filter(t => t && parseFigmaTabUrl(t.url));
 
       if (figmaTabs.length > 0) {
-        const activeTab = figmaTabs[0];
+        const activeTab = await pickActiveTab(figmaTabs);
         figmaDot.className = "status-dot dot-green";
-        
-        // Parse File Key and Node ID from tab URL
-        try {
-          const url = new URL(activeTab.url);
-          const parts = url.pathname.split("/");
-          const idx = parts.indexOf("design") !== -1 ? parts.indexOf("design") :
-                      parts.indexOf("file") !== -1 ? parts.indexOf("file") :
-                      parts.indexOf("board");
-          
-          if (idx !== -1 && idx + 1 < parts.length) {
-            figmaFileKey.textContent = parts[idx + 1].substring(0, 16) + "...";
-            figmaFileKey.title = parts[idx + 1];
-          } else {
-            figmaFileKey.textContent = "Detected";
-          }
 
-          const nodeParam = url.searchParams.get("node-id");
-          if (nodeParam) {
-            figmaNodeId.textContent = nodeParam.replace(/-/g, ":");
-          } else if (state?.lastSelection?.nodeId) {
+        // Parse File Key and Node ID from active tab URL
+        const parsed = parseFigmaTabUrl(activeTab.url);
+        if (parsed) {
+          const parsedFileKey = parsed.fileKey;
+          figmaFileKey.textContent = parsedFileKey.length > 16
+            ? parsedFileKey.substring(0, 16) + "..."
+            : parsedFileKey;
+          figmaFileKey.title = parsedFileKey;
+
+          if (parsed.nodeId) {
+            figmaNodeId.textContent = parsed.nodeId;
+          } else if (
+            state?.lastSelection?.nodeId &&
+            (!state.lastSelection.fileKey || state.lastSelection.fileKey === parsedFileKey)
+          ) {
             figmaNodeId.textContent = state.lastSelection.nodeId;
           } else {
             figmaNodeId.textContent = "(None selected)";
@@ -79,13 +155,17 @@ document.addEventListener("DOMContentLoaded", () => {
           const isInjected = state?.injectedTabs?.includes(activeTab.id);
           figmaInjected.textContent = isInjected ? "Active (MAIN world)" : "Pending Tool Call";
           figmaInjected.style.color = isInjected ? "#10b981" : "#94a3b8";
-        } catch (_) {
+        } else {
           figmaFileKey.textContent = "Figma Tab Active";
+          figmaFileKey.title = "";
           figmaNodeId.textContent = "-";
+          figmaInjected.textContent = "Pending Tool Call";
+          figmaInjected.style.color = "#94a3b8";
         }
       } else {
         figmaDot.className = "status-dot dot-gray";
         figmaFileKey.textContent = "No tab found";
+        figmaFileKey.title = "";
         figmaNodeId.textContent = "None";
         figmaInjected.textContent = "No";
         figmaInjected.style.color = "#94a3b8";
@@ -93,14 +173,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // 3. Query cookies for active Figma session
       try {
-        const cookie = await chrome.cookies.get({ url: "https://www.figma.com", name: "figma.session" });
-        if (cookie && cookie.value) {
+        const sessionCookie = await findFigmaCookie("figma.session");
+        const authCookie = await findFigmaCookie("__Host-figma.authn");
+        const activeCookie = isCookieValid(sessionCookie)
+          ? sessionCookie
+          : (isCookieValid(authCookie) ? authCookie : null);
+
+        if (activeCookie) {
           sessionDot.className = "status-dot dot-green";
           sessionStatus.textContent = "Authenticated Cookie Active";
-          
+
           // Check user identity if available
-          const didCookie = await chrome.cookies.get({ url: "https://www.figma.com", name: "__Host-figma.user_prefs" });
-          sessionUser.textContent = didCookie ? "Logged In (Chrome)" : "Active Session";
+          const prefsCookie = await findFigmaCookie("__Host-figma.user_prefs");
+          sessionUser.textContent = isCookieValid(prefsCookie) ? "Logged In (Chrome)" : "Active Session";
         } else {
           sessionDot.className = "status-dot dot-amber";
           sessionStatus.textContent = "No Web Cookie (Sync Desktop?)";
@@ -111,9 +196,29 @@ document.addEventListener("DOMContentLoaded", () => {
         sessionStatus.textContent = "Cookie inspection unavailable";
         sessionUser.textContent = "Unknown";
       }
+      return true;
     } catch (err) {
       console.error("[Figma MCP Popup] Error updating UI:", err);
+      return false;
     }
+  }
+
+  function updateUI() {
+    if (updatePromise) {
+      updateQueued = true;
+      return updatePromise;
+    }
+    updatePromise = (async () => {
+      let ok = true;
+      do {
+        updateQueued = false;
+        ok = await runUpdateUI();
+      } while (updateQueued);
+      return ok;
+    })().finally(() => {
+      updatePromise = null;
+    });
+    return updatePromise;
   }
 
   // Action listeners
@@ -121,8 +226,13 @@ document.addEventListener("DOMContentLoaded", () => {
     btnReconnect.disabled = true;
     showToast("Reconnecting WebSocket...", "success", 2000);
     try {
-      await chrome.runtime.sendMessage({ action: "TRIGGER_RECONNECT" });
-    } catch (_) {}
+      const res = await chrome.runtime.sendMessage({ action: "TRIGGER_RECONNECT" });
+      if (res && res.success === false) {
+        showToast(res.error || "Reconnect failed", "error", 3000);
+      }
+    } catch (err) {
+      showToast(err?.message || "Failed to contact background service worker", "error", 3000);
+    }
     setTimeout(() => {
       btnReconnect.disabled = false;
       updateUI();
@@ -131,8 +241,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   btnRefreshTabs.addEventListener("click", async () => {
     btnRefreshTabs.disabled = true;
-    await updateUI();
-    showToast("Tabs & status refreshed", "success", 1500);
+    const ok = await updateUI();
+    showToast(ok ? "Tabs & status refreshed" : "Failed to refresh status", ok ? "success" : "error", 1500);
     setTimeout(() => {
       btnRefreshTabs.disabled = false;
     }, 500);
@@ -144,17 +254,19 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const res = await chrome.runtime.sendMessage({ action: "TRIGGER_SYNC_SESSION" });
       if (res && res.success) {
-        showToast("Session synced successfully!", "success", 3000);
+        const synced = res.metadata && typeof res.metadata.syncedCookies === "number"
+          ? ` (${res.metadata.syncedCookies} cookies)`
+          : "";
+        showToast(`Session synced successfully${synced}!`, "success", 3000);
       } else {
-        showToast(res?.error || "Sync request delivered", "success", 3000);
+        showToast(res?.error || "Session sync failed", "error", 3000);
       }
-    } catch (e) {
-      showToast("Sync triggered via background bridge", "success", 2000);
-    }
-    setTimeout(() => {
+    } catch (err) {
+      showToast(err?.message || "Failed to reach background service worker", "error", 3000);
+    } finally {
       btnSyncSession.disabled = false;
       updateUI();
-    }, 2000);
+    }
   });
 
   // Initial load

@@ -6,6 +6,7 @@
 
 const MCP_WEBSOCKET_URL = "ws://127.0.0.1:9223";
 let socket = null;
+let reconnectTimer = null;
 let reconnectDelay = 1000;
 const MAX_RECONNECT_DELAY = 16000;
 let activePorts = new Set();
@@ -16,6 +17,8 @@ const syncCallbacks = new Map();
 // Tracks tabs that have already had inject.js injected into the MAIN world.
 // Prevents redundant re-injection on repeated requests to the same tab.
 const injectedTabs = new Set();
+const injectionInFlight = new Map();
+const tabEpochs = new Map();
 
 // Active 20-second heartbeat ping to keep Manifest V3 Service Worker alive
 function startHeartbeat() {
@@ -56,36 +59,114 @@ function updateBadge(status) {
   } catch (_) {}
 }
 
+function safeSocketSend(ws, payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+    return true;
+  } catch (err) {
+    console.error("[Figma MCP] WebSocket send failed:", err);
+    return false;
+  }
+}
+
+function failPendingSyncCallbacks(errorMessage) {
+  for (const [id, entry] of syncCallbacks.entries()) {
+    syncCallbacks.delete(id);
+    if (entry && entry.timeout) clearTimeout(entry.timeout);
+    try {
+      if (entry && typeof entry.callback === "function") {
+        entry.callback({
+          event: "SYNC_SESSION_RESPONSE",
+          requestId: id,
+          success: false,
+          error: errorMessage
+        });
+      }
+    } catch (_) {}
+  }
+}
+
+function bumpTabEpoch(tabId) {
+  const next = (tabEpochs.get(tabId) || 0) + 1;
+  tabEpochs.set(tabId, next);
+  injectionInFlight.delete(tabId);
+  return next;
+}
+
 // 1. Establish WebSocket Connection with Auto-reconnect & Exponential Backoff
-function connectWebSocket() {
+function connectWebSocket(force = false) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  if (
+    !force &&
+    socket &&
+    (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
   console.log(`[Figma MCP] Connecting to WebSocket at ${MCP_WEBSOCKET_URL}...`);
   updateBadge("reconnecting");
-  
+
   if (socket) {
+    const previous = socket;
+    socket = null;
+    previous.onopen = null;
+    previous.onmessage = null;
+    previous.onclose = null;
+    previous.onerror = null;
     try {
-      socket.close();
+      previous.close();
     } catch (e) {}
   }
 
-  socket = new WebSocket(MCP_WEBSOCKET_URL);
+  let ws;
+  try {
+    ws = new WebSocket(MCP_WEBSOCKET_URL);
+  } catch (err) {
+    console.error("[Figma MCP] Failed to create WebSocket:", err);
+    updateBadge("disconnected");
+    scheduleReconnect();
+    return;
+  }
 
-  socket.onopen = () => {
+  socket = ws;
+
+  ws.onopen = () => {
+    if (socket !== ws) return;
     console.log("[Figma MCP] WebSocket connection established successfully.");
     updateBadge("connected");
     reconnectDelay = 1000; // Reset backoff on successful connection
     startHeartbeat();
+
+    // Replay the last known selection so a freshly (re)started server has context.
+    if (latestSelection) {
+      safeSocketSend(ws, {
+        event: "SELECTION_CHANGED",
+        fileKey: latestSelection.fileKey,
+        nodeId: latestSelection.nodeId,
+        timestamp: latestSelection.timestamp
+      });
+    }
   };
 
-  socket.onmessage = async (event) => {
+  ws.onmessage = async (event) => {
+    if (socket !== ws) return;
     console.log("[Figma MCP] Received message from server:", event.data);
     try {
       const message = JSON.parse(event.data);
-      
+      if (!message || typeof message !== "object") return;
+
       if (message.event === "SYNC_SESSION_RESPONSE") {
-        const callback = syncCallbacks.get(message.requestId);
-        if (callback) {
+        const entry = syncCallbacks.get(message.requestId);
+        if (entry) {
           syncCallbacks.delete(message.requestId);
-          callback(message);
+          if (entry.timeout) clearTimeout(entry.timeout);
+          entry.callback(message);
         }
         return;
       }
@@ -100,14 +181,19 @@ function connectWebSocket() {
     }
   };
 
-  socket.onclose = (event) => {
-    console.warn(`[Figma MCP] WebSocket disconnected (Code: ${event.code}). Reconnecting in ${reconnectDelay}ms...`);
+  ws.onclose = (event) => {
+    if (socket !== ws) return;
+    socket = null;
+    const closeCode = event && event.code !== undefined ? event.code : "unknown";
+    console.warn(`[Figma MCP] WebSocket disconnected (Code: ${closeCode}). Reconnecting in ${reconnectDelay}ms...`);
     stopHeartbeat();
     updateBadge("disconnected");
+    failPendingSyncCallbacks("Local MCP server disconnected before responding.");
     scheduleReconnect();
   };
 
-  socket.onerror = (error) => {
+  ws.onerror = (error) => {
+    if (socket !== ws) return;
     console.error("[Figma MCP] WebSocket error:", error);
     stopHeartbeat();
     updateBadge("disconnected");
@@ -115,10 +201,14 @@ function connectWebSocket() {
 }
 
 function scheduleReconnect() {
-  socket = null;
+  if (reconnectTimer) return;
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
   const delay = reconnectDelay;
   reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY);
-  setTimeout(() => {
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
     connectWebSocket();
   }, delay);
 }
@@ -135,22 +225,152 @@ function sendWebSocketResponse(requestId, payload) {
     ...payload
   });
   console.log("[Figma MCP] Sending response:", response);
-  socket.send(response);
+  try {
+    socket.send(response);
+  } catch (err) {
+    console.error("[Figma MCP] Failed to send WebSocket response:", err);
+  }
 }
 
 // 3. Inject inject.js into the page's MAIN world via chrome.scripting (bypasses Figma's CSP).
 async function injectMainWorldScript(tabId) {
-  if (injectedTabs.has(tabId)) return;
+  if (injectedTabs.has(tabId)) return true;
+  if (injectionInFlight.has(tabId)) return injectionInFlight.get(tabId);
+
+  const epoch = tabEpochs.get(tabId) || 0;
+  const promise = (async () => {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["inject.js"],
+        world: "MAIN"
+      });
+      if ((tabEpochs.get(tabId) || 0) === epoch) {
+        injectedTabs.add(tabId);
+        console.log(`[Figma MCP] inject.js injected into MAIN world for tab ${tabId}.`);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn(`[Figma MCP] MAIN world injection skipped for tab ${tabId}:`, err.message);
+      return false;
+    }
+  })();
+
+  injectionInFlight.set(tabId, promise);
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["inject.js"],
-      world: "MAIN"
+    return await promise;
+  } finally {
+    if (injectionInFlight.get(tabId) === promise) {
+      injectionInFlight.delete(tabId);
+    }
+  }
+}
+
+function extractFileKeyFromUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:") return null;
+    if (!/(^|\.)figma\.com$/i.test(url.hostname)) return null;
+    const match = /^\/(?:design|file|board|proto)\/([^/]+)/i.exec(url.pathname);
+    if (!match) return null;
+    try {
+      return decodeURIComponent(match[1]) || null;
+    } catch (_) {
+      return match[1] || null;
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+function isFigmaDocumentUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:") return false;
+    if (!/(^|\.)figma\.com$/i.test(url.hostname)) return false;
+    return /^\/(design|file|board|proto)\/[^/]+/i.test(url.pathname);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function getFocusedWindowId() {
+  try {
+    if (chrome.windows && typeof chrome.windows.getLastFocused === "function") {
+      const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+      return win && typeof win.id === "number" ? win.id : null;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function pickActiveTab(tabs) {
+  const activeTabs = (tabs || []).filter(t => t && t.active);
+  if (activeTabs.length <= 1) return activeTabs[0] || null;
+
+  const focusedWindowId = await getFocusedWindowId();
+  if (focusedWindowId !== null) {
+    const focusedTab = activeTabs.find(t => t.windowId === focusedWindowId);
+    if (focusedTab) return focusedTab;
+  }
+
+  // Fallback for environments that do not expose window focus info.
+  return activeTabs.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+}
+
+function clearTrackedSelectionIfNeeded(tabId) {
+  if (!latestSelection) return;
+  if (tabId !== undefined && latestSelection.tabId !== undefined && latestSelection.tabId !== tabId) {
+    return;
+  }
+  latestSelection = null;
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    safeSocketSend(socket, {
+      event: "SELECTION_CHANGED",
+      fileKey: null,
+      nodeId: null,
+      timestamp: Date.now()
     });
-    injectedTabs.add(tabId);
-    console.log(`[Figma MCP] inject.js injected into MAIN world for tab ${tabId}.`);
+  }
+}
+
+function sendTabMessage(tabId, payload) {
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.tabs.sendMessage(tabId, payload, (response) => {
+        const lastError = chrome.runtime && chrome.runtime.lastError;
+        if (lastError) {
+          reject(new Error(lastError.message || String(lastError)));
+        } else {
+          resolve(response);
+        }
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function dispatchQueryToTab(tabId, payload) {
+  try {
+    return await sendTabMessage(tabId, payload);
   } catch (err) {
-    console.warn(`[Figma MCP] MAIN world injection skipped for tab ${tabId}:`, err.message);
+    console.warn("[Figma MCP] Content script unavailable, attempting dynamic injection:", err.message);
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["content.js"]
+      });
+    } catch (injectErr) {
+      throw new Error(`Content script unavailable: ${injectErr.message || err.message}`);
+    }
+    try {
+      return await sendTabMessage(tabId, payload);
+    } catch (retryErr) {
+      throw new Error(`Content script unavailable: ${retryErr.message}`);
+    }
   }
 }
 
@@ -158,15 +378,30 @@ async function injectMainWorldScript(tabId) {
 async function handleGetNodeData(requestId, fileKey, nodeId, fetchSelection = false) {
   try {
     const tabs = await chrome.tabs.query({ url: "https://*.figma.com/*" });
-    const figmaTabs = tabs.filter(t => t.url && (t.url.includes("/design/") || t.url.includes("/file/") || t.url.includes("/board/")));
-    
+    const figmaTabs = (tabs || []).filter(t => t && t.url && isFigmaDocumentUrl(t.url));
+
     let targetTab = null;
-    if (fileKey && figmaTabs.length > 0) {
-      targetTab = figmaTabs.find(t => t.url && t.url.includes(fileKey));
+    if (fetchSelection) {
+      // A live selection always belongs to the currently active Figma tab.
+      targetTab =
+        (await pickActiveTab(figmaTabs)) ||
+        (fileKey ? figmaTabs.find(t => extractFileKeyFromUrl(t.url) === fileKey) : null) ||
+        figmaTabs[0] ||
+        null;
+    } else if (fileKey) {
+      const matchingTabs = figmaTabs.filter(t => extractFileKeyFromUrl(t.url) === fileKey);
+      if (matchingTabs.length === 0) {
+        sendWebSocketResponse(requestId, {
+          success: false,
+          error: `No active Figma tab found for file key "${fileKey}". Open that file in Google Chrome or verify the fileKey.`
+        });
+        return;
+      }
+      targetTab = (await pickActiveTab(matchingTabs)) || matchingTabs[0];
     }
-    
-    if (!targetTab && figmaTabs.length > 0) {
-      targetTab = figmaTabs.find(t => t.active) || figmaTabs[0];
+
+    if (!targetTab && !fileKey) {
+      targetTab = (await pickActiveTab(figmaTabs)) || figmaTabs[0] || null;
     }
 
     if (targetTab) {
@@ -174,46 +409,28 @@ async function handleGetNodeData(requestId, fileKey, nodeId, fetchSelection = fa
 
       await injectMainWorldScript(targetTab.id);
 
-      const dispatchQuery = (tabId, payload) => {
-        chrome.tabs.sendMessage(tabId, payload, async (response) => {
-          if (chrome.runtime.lastError) {
-            console.warn("[Figma MCP] Content script unavailable, attempting dynamic injection:", chrome.runtime.lastError.message);
-            try {
-              await chrome.scripting.executeScript({
-                target: { tabId },
-                files: ["content.js"]
-              });
-              setTimeout(() => {
-                chrome.tabs.sendMessage(tabId, payload, (retryRes) => {
-                  if (chrome.runtime.lastError) {
-                    console.warn("[Figma MCP] Content script still unavailable after injection:", chrome.runtime.lastError.message);
-                    sendWebSocketResponse(requestId, { success: false, error: `Content script unavailable: ${chrome.runtime.lastError.message}` });
-                    return;
-                  }
-                  if (retryRes && retryRes.success) {
-                    sendWebSocketResponse(requestId, { success: true, data: retryRes.data });
-                  } else {
-                    sendWebSocketResponse(requestId, { success: false, error: retryRes?.error || "Content script failed to retrieve node data." });
-                  }
-                });
-              }, 150);
-              return;
-            } catch (injectErr) {
-              sendWebSocketResponse(requestId, { success: false, error: `Content script unavailable: ${injectErr.message}` });
-              return;
-            }
-          }
-
-          if (response && response.success) {
-            sendWebSocketResponse(requestId, { success: true, data: response.data });
-          } else {
-            console.warn("[Figma MCP] Content script failed node fetch. Error:", response?.error);
-            sendWebSocketResponse(requestId, { success: false, error: response?.error || "Content script failed to retrieve node data." });
-          }
+      const payload = { action: "FETCH_NODE_DATA", fileKey, nodeId, fetchSelection };
+      let response;
+      try {
+        response = await dispatchQueryToTab(targetTab.id, payload);
+      } catch (dispatchErr) {
+        sendWebSocketResponse(requestId, {
+          success: false,
+          error: dispatchErr.message || "Content script unavailable."
         });
-      };
+        return;
+      }
 
-      dispatchQuery(targetTab.id, { action: "FETCH_NODE_DATA", fileKey, nodeId, fetchSelection });
+      if (response && response.success) {
+        const result = { success: true, data: response.data };
+        if (fetchSelection) {
+          result.fileKey = extractFileKeyFromUrl(targetTab.url) || fileKey || null;
+        }
+        sendWebSocketResponse(requestId, result);
+      } else {
+        console.warn("[Figma MCP] Content script failed node fetch. Error:", response?.error);
+        sendWebSocketResponse(requestId, { success: false, error: response?.error || "Content script failed to retrieve node data." });
+      }
     } else {
       console.log("[Figma MCP] No active Figma tab found.");
       sendWebSocketResponse(requestId, { success: false, error: "No active Figma tab found in Google Chrome. Please open Figma to enable extraction." });
@@ -243,6 +460,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "mcp-keepalive") {
     console.log("[Figma MCP] Heartbeat alarm fired.");
     if (!socket || socket.readyState !== WebSocket.OPEN) {
+      if (socket && socket.readyState === WebSocket.CONNECTING) {
+        return;
+      }
       console.log("[Figma MCP] WebSocket inactive. Reconnecting...");
       connectWebSocket();
     } else {
@@ -254,20 +474,48 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== "object") return;
+
   if (message.action === "SELECTION_CHANGED") {
+    // Ignore background-tab URL changes when Chrome reports that the sender
+    // is not the active tab in its window; otherwise an inactive Figma tab
+    // can overwrite the live selection of the tab the user is working in.
+    if (sender && sender.tab && sender.tab.active === false) {
+      sendResponse({ success: true, ignored: true });
+      return true;
+    }
+
+    const fileKey = typeof message.fileKey === "string" && message.fileKey ? message.fileKey : null;
+    const nodeId = typeof message.nodeId === "string" && message.nodeId ? message.nodeId : null;
+
+    if (!fileKey || !nodeId) {
+      latestSelection = null;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        safeSocketSend(socket, {
+          event: "SELECTION_CHANGED",
+          fileKey,
+          nodeId: null,
+          timestamp: Date.now()
+        });
+      }
+      sendResponse({ success: true });
+      return true;
+    }
+
     latestSelection = {
-      fileKey: message.fileKey,
-      nodeId: message.nodeId,
+      fileKey,
+      nodeId,
+      tabId: sender && sender.tab && sender.tab.id !== undefined ? sender.tab.id : undefined,
       timestamp: Date.now()
     };
-    console.log("[Figma MCP] Broadcast selection change:", message.nodeId);
+    console.log("[Figma MCP] Broadcast selection change:", nodeId);
     if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({
+      safeSocketSend(socket, {
         event: "SELECTION_CHANGED",
-        fileKey: message.fileKey,
-        nodeId: message.nodeId,
-        timestamp: Date.now()
-      }));
+        fileKey,
+        nodeId,
+        timestamp: latestSelection.timestamp
+      });
     }
     sendResponse({ success: true });
     return true;
@@ -276,7 +524,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "GET_POPUP_STATE") {
     sendResponse({
       wsConnected: Boolean(socket && socket.readyState === WebSocket.OPEN),
-      isConnecting: Boolean(!socket && reconnectDelay > 1000),
+      isConnecting: Boolean(
+        (socket && socket.readyState === WebSocket.CONNECTING) || reconnectTimer
+      ),
       injectedTabs: Array.from(injectedTabs),
       lastSelection: latestSelection
     });
@@ -286,7 +536,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "TRIGGER_RECONNECT") {
     console.log("[Figma MCP] Manual reconnect requested from popup.");
     reconnectDelay = 1000;
-    connectWebSocket();
+    connectWebSocket(true);
     sendResponse({ success: true });
     return true;
   }
@@ -303,19 +553,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     const syncId = `sync_${Date.now()}`;
     const timeout = setTimeout(() => {
+      const entry = syncCallbacks.get(syncId);
+      if (!entry) return;
       syncCallbacks.delete(syncId);
-      sendResponse({ success: false, error: "Session sync timed out after 15s." });
+      try {
+        sendResponse({ success: false, error: "Session sync timed out after 15s." });
+      } catch (_) {}
     }, 15000);
 
-    syncCallbacks.set(syncId, (resp) => {
-      clearTimeout(timeout);
-      sendResponse(resp);
+    syncCallbacks.set(syncId, {
+      timeout,
+      callback: (resp) => {
+        clearTimeout(timeout);
+        try {
+          sendResponse(resp);
+        } catch (_) {}
+      }
     });
 
-    socket.send(JSON.stringify({
+    const sent = safeSocketSend(socket, {
       event: "TRIGGER_SYNC_SESSION",
       requestId: syncId
-    }));
+    });
+
+    if (!sent) {
+      clearTimeout(timeout);
+      syncCallbacks.delete(syncId);
+      sendResponse({
+        success: false,
+        error: "Failed to send session sync request to the local MCP server."
+      });
+    }
     return true;
   }
 });
@@ -323,22 +591,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // 6. Clear injection guard on tab navigation or closure
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading") {
+    bumpTabEpoch(tabId);
     injectedTabs.delete(tabId);
+    clearTrackedSelectionIfNeeded(tabId);
   }
 
-  if (
-    changeInfo.status === "complete" &&
-    tab.url &&
-    (tab.url.includes("figma.com/design/") ||
-      tab.url.includes("figma.com/file/") ||
-      tab.url.includes("figma.com/board/"))
-  ) {
+  if (changeInfo.status === "complete" && tab && isFigmaDocumentUrl(tab.url)) {
     injectMainWorldScript(tabId);
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  bumpTabEpoch(tabId);
   injectedTabs.delete(tabId);
+  tabEpochs.delete(tabId);
+  clearTrackedSelectionIfNeeded(tabId);
 });
 
 // Initialize connection on start

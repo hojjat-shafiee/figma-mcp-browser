@@ -20,48 +20,77 @@ function getPythonCandidateCommands() {
 }
 
 /**
- * Execute session_sync.py with interpreter fallback and return parsed JSON
+ * Execute session_sync.py with interpreter fallback and return parsed JSON.
+ * A spawn failure (for example ENOENT) emits both an "error" and a "close"
+ * event; the stale "close" event must not race the fallback interpreter or
+ * settle the returned promise twice.
  */
 function runSessionSync(args = []) {
   const candidates = getPythonCandidateCommands();
 
   return new Promise((resolve, reject) => {
     let index = 0;
+    let settled = false;
+    const spawnErrors = [];
+    const safeArgs = [];
+    for (const arg of args) {
+      if (arg === undefined || arg === null) continue;
+      safeArgs.push(String(arg));
+    }
+
+    const settle = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value);
+    };
 
     function tryNext() {
+      if (settled) return;
       if (index >= candidates.length) {
-        return reject(
-          new Error("Python interpreter not found on system. Please ensure Python 3.10+ is installed.")
+        const detail = spawnErrors.length > 0 ? ` (${spawnErrors.join("; ")})` : "";
+        return settle(
+          new Error(`Python interpreter not found on system. Please ensure Python 3.10+ is installed.${detail}`)
         );
       }
 
       const candidate = candidates[index++];
       let proc;
-
       try {
-        proc = spawn(candidate, [SCRIPT_PATH, "--json", ...args], {
+        proc = spawn(candidate, [SCRIPT_PATH, "--json", ...safeArgs], {
           windowsHide: true,
         });
-      } catch (_) {
+      } catch (err) {
+        spawnErrors.push(`${candidate}: ${err.message}`);
         return tryNext();
       }
 
       let stdout = "";
       let stderr = "";
+      let failedToStart = false;
 
-      proc.stdout.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
+      if (proc.stdout) {
+        proc.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+      }
 
-      proc.stderr.on("data", (chunk) => {
-        stderr += chunk.toString();
-      });
+      if (proc.stderr) {
+        proc.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+      }
 
-      proc.on("error", () => {
+      proc.on("error", (err) => {
+        if (failedToStart || settled) return;
+        failedToStart = true;
+        spawnErrors.push(`${candidate}: ${err.message}`);
         tryNext();
       });
 
-      proc.on("close", (code) => {
+      proc.on("close", (code, signal) => {
+        if (failedToStart || settled) return;
+
         const trimmedStdout = stdout.trim();
         let parsed = null;
         if (trimmedStdout) {
@@ -72,19 +101,22 @@ function runSessionSync(args = []) {
 
         if (code !== 0) {
           if (parsed && !parsed.success && parsed.error) {
-            return reject(new Error(parsed.error));
+            return settle(new Error(parsed.error));
           }
-          return reject(new Error(stderr.trim() || `Session sync failed with exit code ${code}`));
+          if (signal) {
+            return settle(new Error(stderr.trim() || `Session sync terminated by signal ${signal}`));
+          }
+          return settle(new Error(stderr.trim() || `Session sync failed with exit code ${code}`));
         }
 
         if (parsed) {
-          return resolve(parsed);
+          return settle(null, parsed);
         }
 
         try {
-          resolve(JSON.parse(trimmedStdout));
-        } catch (err) {
-          reject(new Error(`Failed to parse session sync output: ${stdout || stderr}`));
+          return settle(null, JSON.parse(trimmedStdout));
+        } catch (_) {
+          return settle(new Error(`Failed to parse session sync output: ${stdout || stderr}`));
         }
       });
     }
